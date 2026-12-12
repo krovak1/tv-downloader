@@ -85,6 +85,14 @@ def make_opener(acc=None, cookiefile=None):
             jar.load(cookiefile, ignore_discard=True, ignore_expires=True)
         except Exception:
             pass
+    if acc and acc.get("mode") == "browser":
+        # cookies z prohlížeče – přes yt-dlp (umí Firefox, Chrome, Edge… včetně dešifrování)
+        try:
+            from yt_dlp.cookies import extract_cookies_from_browser
+            for c in extract_cookies_from_browser(acc.get("browser") or "firefox"):
+                jar.set_cookie(c)
+        except Exception:
+            pass
     handlers = [urllib.request.HTTPCookieProcessor(jar)]
     if acc and acc.get("mode") == "password" and acc.get("user"):
         pm = urllib.request.HTTPPasswordMgrWithDefaultRealm()
@@ -174,6 +182,66 @@ def extract_links(page_url, opener=None):
         seen.add(u)
         out.append(u)
     return out
+
+
+# ------------------------------------------------------------------ torrenty
+
+def bdecode(data):
+    """Minimální bencode dekodér (pro .torrent soubory)."""
+    def dec(i):
+        c = data[i:i + 1]
+        if c == b"i":
+            j = data.index(b"e", i)
+            return int(data[i + 1:j]), j + 1
+        if c == b"l":
+            i, out = i + 1, []
+            while data[i:i + 1] != b"e":
+                v, i = dec(i)
+                out.append(v)
+            return out, i + 1
+        if c == b"d":
+            i, out = i + 1, {}
+            while data[i:i + 1] != b"e":
+                k, i = dec(i)
+                v, i = dec(i)
+                out[k] = v
+            return out, i + 1
+        j = data.index(b":", i)
+        n = int(data[i:j])
+        return data[j + 1:j + 1 + n], j + 1 + n
+    v, _ = dec(0)
+    return v
+
+
+def torrent_info(data):
+    """Název, velikost, privátní příznak a trackery z .torrent souboru."""
+    try:
+        meta = bdecode(data)
+        info = meta[b"info"]
+    except Exception:
+        raise DownloadError("Soubor není platný torrent")
+    raw = info.get(b"name.utf-8") or info.get(b"name") or b"torrent"
+    name = raw.decode("utf-8", "replace")
+    if b"length" in info:
+        size = info[b"length"]
+    else:
+        size = sum(f.get(b"length", 0) for f in info.get(b"files", []))
+    trackers = []
+    if meta.get(b"announce"):
+        trackers.append(meta[b"announce"].decode("utf-8", "replace"))
+    for tier in meta.get(b"announce-list", []) or []:
+        for t in tier:
+            t = t.decode("utf-8", "replace")
+            if t not in trackers:
+                trackers.append(t)
+    return {"name": name, "size": size, "private": info.get(b"private") == 1,
+            "files": len(info.get(b"files", [])) or 1, "trackers": trackers}
+
+
+def torrent_cache_dir():
+    d = os.path.join(tempfile.gettempdir(), "stahovac-torrenty")
+    os.makedirs(d, exist_ok=True)
+    return d
 
 
 # ------------------------------------------------------------------ md5-crypt (Webshare)
@@ -471,7 +539,10 @@ class Task(QThread):
                 self.extract(self.saved_path)
             self.finished_item.emit(self.iid, "Hotovo", self.saved_path or "")
         except Stopped:
-            self.finished_item.emit(self.iid, "Zastaveno", "")
+            if getattr(self, "seeding", False):
+                self.finished_item.emit(self.iid, "Hotovo", self.saved_path or "")
+            else:
+                self.finished_item.emit(self.iid, "Zastaveno", "")
         except Exception as e:
             msg = str(e) or e.__class__.__name__
             if isinstance(e, urllib.error.HTTPError):
@@ -484,9 +555,12 @@ class Task(QThread):
         url, method = self.url, self.opts.get("method", "Automaticky")
         if url.startswith("rclone:"):
             return self.plan_rclone(url[7:])
-        if url.startswith("magnet:") or (urllib.parse.urlparse(url).path.lower().endswith(".torrent")
-                                          and method != "Video (yt-dlp)"):
-            return self.plan_aria2(url, torrent=True)
+        if url.startswith("magnet:"):
+            return self.plan_torrent(url)
+        if os.path.isfile(url) and url.lower().endswith(".torrent"):
+            return self.plan_torrent(url, path=url)
+        if urllib.parse.urlparse(url).path.lower().endswith(".torrent") and method != "Video (yt-dlp)":
+            return self.plan_torrent_url(url)
         if method == "Video (yt-dlp)":
             return self.plan_ytdlp()
         if method == "Soubor (přímý odkaz)":
@@ -509,14 +583,26 @@ class Task(QThread):
         except Exception as e:
             self.log.emit(f"Nelze zjistit typ odkazu ({e}), zkouším yt-dlp\n")
             return self.plan_ytdlp()
+        if info["type"] in ("application/x-bittorrent", "application/x-torrent") or \
+                info["name"].lower().endswith(".torrent"):
+            return self.plan_torrent_url(info["url"], op)
         if not info["html"]:
             self.titled.emit(self.iid, info["name"], "Soubor")
             return self.plan_file(Plan("http", url=info["url"], opener=op, filename=info["name"]))
+        if re.search(r"torrent|download\.php|dl\.php|/download|getfile", url, re.I):
+            raise DownloadError("Odkaz vrátil webovou stránku místo souboru – nejspíš chybí přihlášení "
+                                "(např. na torrent trackeru). V Účtech přidejte web s cookies z prohlížeče, "
+                                "nebo soubor stáhněte ručně a přetáhněte do okna.")
         return self.plan_ytdlp(generic=True)
 
     def site_opener(self, url):
         acc = self.account(url) or {}
-        return make_opener(acc, acc.get("cookiefile") if acc.get("mode") == "file" else None)
+        op = make_opener(acc, acc.get("cookiefile") if acc.get("mode") == "file" else None)
+        if acc.get("mode") in ("browser", "file") and not len(op.jar):
+            how = (f"z prohlížeče {acc.get('browser')} (potřeba Python modul yt-dlp a zavřený prohlížeč)"
+                   if acc.get("mode") == "browser" else "ze souboru cookies.txt")
+            self.log.emit(f"⚠ Nepodařilo se načíst cookies {how}\n")
+        return op
 
     def plan_ytdlp(self, generic=False):
         base = self.tools.get("ytdlp")
@@ -556,7 +642,7 @@ class Task(QThread):
             cmd += ["--seed-time=0", "--bt-save-metadata=false", "--follow-torrent=mem"]
             self.titled.emit(self.iid, "", "Torrent")
         else:
-            cmd += ["-x", n, "-s", n, "-k", "1M"]
+            cmd += ["-x", n, "-s", n, "-k", "1M", "--follow-torrent=false", "--follow-metalink=false"]
         rate = self.opts.get("rate", "").strip()
         if rate:
             cmd.append(f"--max-download-limit={rate}")
@@ -580,6 +666,76 @@ class Task(QThread):
             self._logged = True
         self.log.emit("aria2c: stahuji…\n")
         return Plan("process", cmd=cmd, parser="aria2", extractable=not torrent)
+
+    def plan_torrent_url(self, url, opener=None):
+        """Stáhne .torrent (s přihlášením k trackeru) a předá ho aria2c."""
+        op = opener or self.site_opener(url)
+        if not getattr(self, "_logged", False):
+            self.log.emit(f"\n━━━ {self.url}\n")
+            self._logged = True
+        self.log.emit("Stahuji .torrent soubor…\n")
+        try:
+            _f, h, body = http_get(op, url, timeout=40, limit=50 * 1024 * 1024)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise DownloadError(f"Tracker odmítl přístup (HTTP {e.code}) – v Účtech přidejte web "
+                                    "trackeru s cookies z prohlížeče")
+            raise
+        if not body.startswith(b"d"):
+            if b"<html" in body[:2000].lower() or "html" in (h.get("Content-Type") or ""):
+                raise DownloadError("Tracker vrátil webovou stránku místo torrentu – nejspíš chybí "
+                                    "přihlášení. V Účtech přidejte web trackeru (cookies z prohlížeče).")
+            raise DownloadError("Stažený soubor není torrent")
+        info = torrent_info(body)
+        path = os.path.join(torrent_cache_dir(), safe_name(info["name"])[:80] + ".torrent")
+        with open(path, "wb") as f:
+            f.write(body)
+        return self.plan_torrent(url, path=path, info=info)
+
+    def plan_torrent(self, src, path=None, info=None):
+        a = self.tools.get("aria2c")
+        if not a:
+            raise DownloadError("Torrenty a magnet odkazy potřebují aria2 (Fedora: sudo dnf install aria2)")
+        out = self.opts["outdir"]
+        os.makedirs(out, exist_ok=True)
+        if path and info is None:
+            with open(path, "rb") as f:
+                info = torrent_info(f.read())
+        private = bool(info and info["private"])
+        if info:
+            self.titled.emit(self.iid, info["name"], "Privátní torrent" if private else "Torrent")
+            self.emit_progress(0, "", "", human(info["size"]), force=True)
+        else:
+            dn = dict(urllib.parse.parse_qsl(src.split("?", 1)[-1])).get("dn")
+            self.titled.emit(self.iid, dn or "", "Torrent")
+        if not getattr(self, "_logged", False):
+            self.log.emit(f"\n━━━ {self.url}\n")
+            self._logged = True
+        if info:
+            self.log.emit(f"Torrent: {info['name']} · {human(info['size'])} · souborů {info['files']}"
+                          + (" · PRIVÁTNÍ (DHT a PEX vypnuté)" if private else "") + "\n")
+        # pozor: bez prohlížečového User-Agenta – privátní trackery ho odmítají
+        cmd = [a, "-d", out, "-c", "--file-allocation=none", "--summary-interval=1",
+               "--console-log-level=notice", "--download-result=hide", "--show-console-readout=false",
+               "--enable-color=false", "--bt-save-metadata=false", "--follow-torrent=mem",
+               "--auto-file-renaming=false", "--bt-detach-seed-only=true", "--max-tries=5"]
+        if private:
+            cmd += ["--enable-dht=false", "--enable-dht6=false", "--enable-peer-exchange=false",
+                    "--bt-enable-lpd=false"]
+        seed = self.opts.get("seed_private", True) if private else self.opts.get("seed_public", False)
+        if seed:
+            ratio = float(self.opts.get("seed_ratio", 1.0) or 1.0)
+            minutes = int(self.opts.get("seed_minutes", 120) or 120)
+            cmd += [f"--seed-ratio={ratio:.2f}", f"--seed-time={minutes}"]
+            self.log.emit(f"Po stažení seeduji do poměru {ratio:.1f} nebo nejdéle {minutes} min\n")
+        else:
+            cmd += ["--seed-time=0"]
+        rate = self.opts.get("rate", "").strip()
+        if rate:
+            cmd.append(f"--max-download-limit={rate}")
+        cmd.append(path or src)
+        self.is_torrent = True
+        return Plan("process", cmd=cmd, parser="aria2", extractable=True)
 
     def plan_rclone(self, path):
         rc = self.tools.get("rclone")
@@ -679,6 +835,35 @@ class Task(QThread):
                        r"(?:.*?DL:([\d.]+\w*))?(?:.*?ETA:(\w+))?")
 
     def parse_aria2(self, line):
+        tm = re.search(r"\[#\w+\s+([^\]]*)\]", line)
+        if tm and ("CN:" in tm.group(1) or "SEED" in tm.group(1)):
+            body = tm.group(1)
+            cn = re.search(r"CN:(\d+)", body)
+            sd = re.search(r"SD:(\d+)", body)
+            peers = f"spojení {cn.group(1) if cn else 0}" + (f" · seedů {sd.group(1)}" if sd else "")
+            seed = re.match(r"SEED\(([\d.]+)\)", body)
+            if seed:
+                ul = re.search(r"UL:([\d.]+\w*)", body)
+                if not getattr(self, "seeding", False):
+                    self.seeding = True
+                    self.status.emit(self.iid, "Seeduje")
+                self.emit_progress(100, (ul.group(1) + "/s") if ul else "",
+                                   f"poměr {float(seed.group(1)):.2f} · {peers}", "")
+                return
+            m = self._ARIA.search(line)
+            if m and m.group(2) not in ("0B", "0"):
+                if getattr(self, "_peerwait", False):
+                    self._peerwait = False
+                    self.status.emit(self.iid, "Stahuje")
+                spd = (m.group(4) + "/s") if m.group(4) else ""
+                eta = m.group(5) or ""
+                self.emit_progress(int(m.group(3)), spd, (eta + " · " if eta else "") + peers, m.group(2))
+            else:
+                if not getattr(self, "_peerwait", False):
+                    self._peerwait = True
+                    self.status.emit(self.iid, "Hledám peery…")
+                self.emit_progress(0, "", peers, "")
+            return
         m = self._ARIA.search(line)
         if m:
             size = m.group(2)
@@ -687,12 +872,12 @@ class Task(QThread):
             return
         if line.startswith("FILE:"):
             f = line[5:].strip()
-            if f and not f.startswith("[MEMORY]"):
+            if f and not f.startswith("[MEMORY]") and not getattr(self, "is_torrent", False):
                 self.saved_path = f
                 self.titled.emit(self.iid, os.path.basename(f), "")
             return
         m = re.search(r"Download complete:\s*(.+)$", line)
-        if m:
+        if m and not m.group(1).startswith("[MEMORY]"):
             self.saved_path = m.group(1).strip()
             self.emit_progress(100, "", "", "", force=True)
         if line.startswith(("***", "===", "---")) or not line.strip():

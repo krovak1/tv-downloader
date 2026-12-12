@@ -27,13 +27,13 @@ from PyQt6.QtWidgets import (
     QHeaderView, QAbstractItemView, QProgressBar, QPlainTextEdit, QSplitter, QFileDialog,
     QMessageBox, QDialog, QDialogButtonBox, QStackedWidget, QFrame, QScrollArea, QMenu,
     QSizePolicy, QStyleFactory, QSpinBox, QListWidget, QListWidgetItem, QStyledItemDelegate, QStyle,
-    QToolButton, QButtonGroup, QSystemTrayIcon, QToolTip)
+    QToolButton, QButtonGroup, QSystemTrayIcon, QToolTip, QDoubleSpinBox)
 
 import stahovani as S
 from uloziste import StorageDialog
 
 APP_NAME = "Stahovač"
-APP_VERSION = "3.1"
+APP_VERSION = "3.2"
 
 # ------------------------------------------------------------------ cesty
 
@@ -121,7 +121,8 @@ DEFAULT_OPTS = {
     "mode": "Video", "quality": "Nejlepší", "audio": AUDIOS[0], "container": "mkv",
     "subs": True, "thumb": False, "meta": True, "playlist": True, "rate": "", "extra": "",
     "method": "Automaticky", "aria2": True, "connections": 8, "extract": False,
-    "extract_delete": False,
+    "extract_delete": False, "seed_private": True, "seed_public": False, "seed_ratio": 1.0,
+    "seed_minutes": 120,
 }
 
 
@@ -368,7 +369,7 @@ def stylesheet(t):
     QLabel#hint {{ color: {t['sub']}; font-size: 9pt; background: transparent; }}
     QLabel#badge {{ border-radius: 10px; padding: 4px 12px; font-weight: 700; color: white; }}
     QLabel#emptytitle {{ font-size: 15pt; font-weight: 700; background: transparent; }}
-    QLineEdit, QComboBox, QPlainTextEdit, QSpinBox {{
+    QLineEdit, QComboBox, QPlainTextEdit, QSpinBox, QDoubleSpinBox {{
         background: {t['input']}; border: 1px solid {t['border']}; border-radius: 9px;
         padding: 7px 10px; selection-background-color: {t['accent']}; }}
     QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border: 1px solid {t['accent']}; }}
@@ -1053,16 +1054,17 @@ def parse_speed(s):
     return float(m.group(1)) * {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}[m.group(2)]
 
 
-ACTIVE = ("Zjišťuji…", "Stahuje", "Zpracovává", "Rozbaluje")
+ACTIVE = ("Zjišťuji…", "Stahuje", "Zpracovává", "Rozbaluje", "Hledám peery…", "Seeduje")
 
 
-INDETERMINATE = ("Zjišťuji…", "Zpracovává", "Rozbaluje")
+INDETERMINATE = ("Zjišťuji…", "Zpracovává", "Rozbaluje", "Hledám peery…")
 
 
 def kind_icon(url, it, classify_label):
     if url.startswith("rclone:"):
         return "cloud"
-    if url.startswith("magnet:") or url.lower().split("?")[0].endswith(".torrent"):
+    if url.startswith("magnet:") or url.lower().split("?")[0].endswith(".torrent") or \
+            "orrent" in (it.get("kind") or ""):
         return "magnet"
     if S.find_hoster(url):
         return "box"
@@ -1137,7 +1139,9 @@ class QueueDelegate(QStyledItemDelegate):
 
     def actions(self, it):
         st = it["status"]
-        if st in ACTIVE or st == "Čeká":
+        if st == "Seeduje":
+            prim = ("pause", "stop", "Ukončit sdílení (seedování)")
+        elif st in ACTIVE or st == "Čeká":
             prim = ("pause", "pause", "Pozastavit")
         elif st in ("Chyba", "Hotovo"):
             prim = ("retry", "refresh", "Stáhnout znovu")
@@ -1170,6 +1174,8 @@ class QueueDelegate(QStyledItemDelegate):
         p.drawPath(card_path)
 
         label, color = self.main.classify(it["url"])
+        if "orrent" in (it.get("kind") or ""):
+            label, color = ("Privátní" if it["kind"].startswith("Priv") else "Torrent"), "#a259ff"
         tp = QPainterPath()
         tp.addRoundedRect(tile, 12, 12)
         tc = QColor(color)
@@ -1227,7 +1233,15 @@ class QueueDelegate(QStyledItemDelegate):
         if st == "Stahuje" and it.get("speed"):
             parts.append(it["speed"])
         if st == "Stahuje" and it.get("eta"):
-            parts.append("zbývá " + it["eta"])
+            e = it["eta"]
+            parts.append(("zbývá " + e) if not e.startswith("spojení") else e)
+        if st == "Seeduje":
+            if it.get("speed"):
+                parts.append("↑ " + it["speed"])
+            if it.get("eta"):
+                parts.append(it["eta"])
+        if st == "Hledám peery…" and it.get("eta"):
+            parts.append(it["eta"])
         if st == "Chyba" and it.get("msg"):
             parts.append(it["msg"])
         if parts and right - x > 30:
@@ -2113,6 +2127,34 @@ class MainWindow(QMainWindow):
             self.ch_aria.setText("aria2c není nainstalovaný")
             self.sp_conn.setEnabled(False)
 
+        # --- Torrenty
+        g = group(left, "Torrenty", "Privátní trackery vyžadují sdílení (poměr) – bez seedování "
+                                    "hrozí za „hit & run“ zablokování účtu.")
+        self.ch_seed_priv = chk("Po stažení seedovat privátní torrenty")
+        self.ch_seed_pub = chk("Po stažení seedovat i veřejné torrenty")
+        g.addWidget(self.ch_seed_priv, 2, 0, 1, 2)
+        g.addWidget(self.ch_seed_pub, 3, 0, 1, 2)
+        self.sp_ratio = QDoubleSpinBox()
+        self.sp_ratio.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        self.sp_ratio.setRange(0.1, 20.0)
+        self.sp_ratio.setSingleStep(0.1)
+        self.sp_ratio.setDecimals(1)
+        self.sp_ratio.setPrefix("do poměru  ")
+        g.addWidget(QLabel("Seedovat"), 4, 0)
+        g.addWidget(self.sp_ratio, 4, 1)
+        self.sp_seedmin = QSpinBox()
+        self.sp_seedmin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.sp_seedmin.setRange(1, 10080)
+        self.sp_seedmin.setPrefix("nejdéle  ")
+        self.sp_seedmin.setSuffix("  min")
+        g.addWidget(QLabel(""), 5, 0)
+        g.addWidget(self.sp_seedmin, 5, 1)
+        tip = QLabel("Odkaz na torrent z privátního trackeru (download.php…) potřebuje přihlášení: "
+                     "v Účtech přidejte web trackeru s cookies z prohlížeče.")
+        tip.setObjectName("hint")
+        tip.setWordWrap(True)
+        g.addWidget(tip, 6, 0, 1, 2)
+
         # --- Vzhled
         g = group(left, "Vzhled")
         self.cb_theme = combo(["Tmavý", "Světlý"])
@@ -2199,6 +2241,10 @@ class MainWindow(QMainWindow):
         self.ch_extract.setChecked(o["extract"])
         self.ch_extdel.setChecked(o["extract_delete"])
         self.ch_extdel.setEnabled(o["extract"])
+        self.ch_seed_priv.setChecked(o.get("seed_private", True))
+        self.ch_seed_pub.setChecked(o.get("seed_public", False))
+        self.sp_ratio.setValue(float(o.get("seed_ratio", 1.0)))
+        self.sp_seedmin.setValue(int(o.get("seed_minutes", 120)))
         self.sp_parallel.setValue(int(self.cfg.get("parallel", 3)))
         self.ch_auto.setChecked(self.cfg.get("auto_start", False))
         self.cb_theme.blockSignals(True)
@@ -2220,6 +2266,8 @@ class MainWindow(QMainWindow):
             "aria2": self.ch_aria.isChecked() or (not self.tools.get("aria2c") and self.cfg["opts"]["aria2"]),
             "connections": self.sp_conn.value(), "extract": self.ch_extract.isChecked(),
             "extract_delete": self.ch_extdel.isChecked(),
+            "seed_private": self.ch_seed_priv.isChecked(), "seed_public": self.ch_seed_pub.isChecked(),
+            "seed_ratio": self.sp_ratio.value(), "seed_minutes": self.sp_seedmin.value(),
         }
 
     def update_mode(self, *_):
@@ -2476,7 +2524,8 @@ class MainWindow(QMainWindow):
         t = self.theme()
         return {"Hotovo": t["ok"], "Chyba": t["err"], "Zastaveno": t["warn"], "Pozastaveno": t["warn"],
                 "Stahuje": t["accent"], "Zpracovává": t["accent"], "Rozbaluje": t["accent"],
-                "Zjišťuji…": t["accent"]}.get(st, t["sub"])
+                "Zjišťuji…": t["accent"], "Hledám peery…": t["accent"],
+                "Seeduje": t["ok"]}.get(st, t["sub"])
 
     def tooltip(self, it):
         tip = it["url"]
@@ -2763,7 +2812,8 @@ class MainWindow(QMainWindow):
             return
         limit = int(self.cfg.get("parallel", 3))
         for it in self.items:
-            if len(self.tasks) >= limit:
+            busy = sum(1 for i in self.tasks if self.by_id.get(i, {}).get("status") != "Seeduje")
+            if busy >= limit:
                 break
             if it["status"] == "Čeká" and it["id"] not in self.tasks:
                 self.start_item(it)

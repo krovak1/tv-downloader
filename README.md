@@ -8,7 +8,8 @@ Univerzální stahovač ve stylu JDownloaderu s přehledným GUI (PyQt6, tmavý/
 - **Přímé odkazy na soubory** – rychle přes **aria2c** (více spojení, navazování),
   bez něj vestavěným stahovačem (také navazuje)
 - **Hostingy:** Webshare.cz (s přihlášením), Google Drive, Dropbox, OneDrive, pCloud, MediaFire, Mega
-- **Torrenty a magnet odkazy** (aria2c)
+- **Torrenty a magnet odkazy** (aria2c) – veřejné i privátní (passkey, přihlášení k trackeru přes cookies,
+  vypnuté DHT/PEX, seedování do nastaveného poměru kvůli hit & run)
 - **Cloudová úložiště s přihlášením** (rclone): Google Drive, OneDrive, Dropbox, pCloud, Mega,
   Box, WebDAV/Nextcloud, SFTP, FTP, Samba – procházení složek a stažení souborů i celých složek
 
