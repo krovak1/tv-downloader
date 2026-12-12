@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TV Downloader – spouštěč pro Linux
+# Stahovač – spouštěč pro Linux
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -33,4 +33,4 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
     echo "Upozornění: chybí ffmpeg (Fedora: sudo dnf install ffmpeg | Debian/Ubuntu: sudo apt install ffmpeg)"
 fi
 
-exec python3 tv_downloader.py "$@"
+exec python3 stahovac.py "$@"

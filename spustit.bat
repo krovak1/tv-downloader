@@ -1,5 +1,5 @@
 @echo off
-REM TV Downloader - spoustec pro Windows
+REM Stahovac - spoustec pro Windows
 cd /d "%~dp0"
 
 set PY=
@@ -33,4 +33,4 @@ if errorlevel 1 (
     timeout /t 4 >nul
 )
 
-start "" %PY%w tv_downloader.py
+start "" %PY%w stahovac.py

@@ -1,0 +1,854 @@
+# -*- coding: utf-8 -*-
+"""
+Stahovací jádro Stahovače.
+
+Každá položka fronty běží ve vlastním vlákně (Task). Task nejdřív zjistí, jak odkaz
+stáhnout (resolve → Plan), a potom ho stáhne:
+  • yt-dlp      – videa a audio z ~1800 webů (iPrima, ČT, STVR, YouTube…)
+  • aria2c      – přímé soubory (více spojení, navazování), torrenty a magnet odkazy
+  • vestavěný   – přímé soubory bez aria2c (navazování přes .part)
+  • hostingy    – Webshare (přihlášení), Google Drive, Dropbox, OneDrive, pCloud,
+                  MediaFire, Mega (megatools)
+  • rclone      – vlastní cloudová úložiště s přihlášením (Google Drive, OneDrive, Mega…)
+Po stažení umí rozbalit archivy (7z, nebo vestavěně zip/tar).
+"""
+
+import hashlib
+import html
+import http.cookiejar
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+
+from PyQt6.QtCore import QThread, pyqtSignal
+
+UA = ("Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0")
+CHUNK = 256 * 1024
+
+
+class Stopped(Exception):
+    pass
+
+
+class DownloadError(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ pomocné
+
+def host_of(url):
+    h = url.split("://", 1)[-1].split("/", 1)[0].split("@")[-1].split(":")[0].lower()
+    return h[4:] if h.startswith("www.") else h
+
+
+def domain_match(host, domains):
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
+def human(n):
+    if n is None or n < 0:
+        return ""
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def parse_rate(rate):
+    """'5M' → bajty/s (0 = bez limitu)."""
+    m = re.fullmatch(r"\s*([\d.]+)\s*([kKmMgG]?)\w*\s*", rate or "")
+    if not m:
+        return 0
+    return int(float(m.group(1)) * {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[m.group(2).lower()])
+
+
+def safe_name(name):
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
+    return name[:200] or "soubor"
+
+
+def make_opener(acc=None, cookiefile=None):
+    """urllib opener s cookies a případně HTTP Basic přihlášením."""
+    jar = http.cookiejar.MozillaCookieJar()
+    if cookiefile and os.path.isfile(cookiefile):
+        try:
+            jar.load(cookiefile, ignore_discard=True, ignore_expires=True)
+        except Exception:
+            pass
+    handlers = [urllib.request.HTTPCookieProcessor(jar)]
+    if acc and acc.get("mode") == "password" and acc.get("user"):
+        pm = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        for d in acc.get("domains") or []:
+            pm.add_password(None, "https://" + d, acc["user"], acc.get("password", ""))
+            pm.add_password(None, "http://" + d, acc["user"], acc.get("password", ""))
+        handlers.append(urllib.request.HTTPBasicAuthHandler(pm))
+    op = urllib.request.build_opener(*handlers)
+    op.addheaders = [("User-Agent", UA), ("Accept-Language", "cs,sk;q=0.8,en;q=0.6")]
+    op.jar = jar
+    return op
+
+
+def http_get(opener, url, data=None, headers=None, timeout=30, limit=None):
+    if isinstance(data, dict):
+        data = urllib.parse.urlencode(data).encode()
+    req = urllib.request.Request(url, data=data, headers=headers or {})
+    with opener.open(req, timeout=timeout) as r:
+        body = r.read(limit) if limit else r.read()
+        return r.geturl(), r.headers, body
+
+
+def filename_from(headers, url):
+    cd = headers.get("Content-Disposition", "") if headers else ""
+    m = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)", cd)
+    if m:
+        return safe_name(urllib.parse.unquote(m.group(1).strip('" ')))
+    m = re.search(r'filename\s*=\s*"?([^";]+)"?', cd)
+    if m:
+        raw = m.group(1).strip()
+        try:
+            raw = raw.encode("latin-1").decode("utf-8")
+        except Exception:
+            pass
+        return safe_name(raw)
+    path = urllib.parse.urlparse(url).path
+    return safe_name(urllib.parse.unquote(os.path.basename(path)) or host_of(url))
+
+
+def probe(opener, url):
+    """Zjistí, jestli odkaz vede na soubor, nebo na HTML stránku."""
+    try:
+        req = urllib.request.Request(url, method="HEAD")
+        with opener.open(req, timeout=20) as r:
+            h, final = r.headers, r.geturl()
+    except Exception:
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+        with opener.open(req, timeout=20) as r:
+            h, final = r.headers, r.geturl()
+    ctype = (h.get("Content-Type") or "").split(";")[0].strip().lower()
+    attach = "attachment" in (h.get("Content-Disposition") or "").lower()
+    is_html = ctype in ("text/html", "application/xhtml+xml") and not attach
+    size = h.get("Content-Length")
+    return {"url": final, "html": is_html, "type": ctype,
+            "size": int(size) if size and size.isdigit() else None,
+            "name": filename_from(h, final)}
+
+
+FILE_EXT = re.compile(
+    r"\.(zip|rar|7z|tar|gz|tgz|bz2|xz|zst|iso|img|dmg|exe|msi|apk|deb|rpm|appimage|pdf|epub|mobi|"
+    r"docx?|xlsx?|pptx?|odt|ods|csv|txt|mp4|mkv|avi|mov|wmv|webm|m4v|ts|mp3|flac|wav|ogg|opus|m4a|"
+    r"aac|jpe?g|png|gif|webp|svg|bin|jar|torrent|part\d+\.rar|r\d\d|\d{3})(\?.*)?$", re.I)
+
+
+def looks_like_file(url):
+    return bool(FILE_EXT.search(urllib.parse.urlparse(url).path))
+
+
+def extract_links(page_url, opener=None):
+    """Najde odkazy na stránce (pro „Odkazy ze stránky“)."""
+    opener = opener or make_opener()
+    final, _h, body = http_get(opener, page_url, timeout=30, limit=8 * 1024 * 1024)
+    text = body.decode("utf-8", "replace")
+    found = []
+    for m in re.finditer(r'''(?:href|src|data-src|data-url)\s*=\s*["']([^"'#][^"']*)["']''', text, re.I):
+        found.append(urllib.parse.urljoin(final, html.unescape(m.group(1).strip())))
+    for m in re.finditer(r'https?://[^\s"\'<>()]+', text):
+        found.append(html.unescape(m.group(0)).rstrip(".,;"))
+    for m in re.finditer(r'magnet:\?[^\s"\'<>]+', text):
+        found.append(html.unescape(m.group(0)))
+    seen, out = set(), []
+    for u in found:
+        if not u.startswith(("http://", "https://", "magnet:")) or u in seen:
+            continue
+        if re.search(r"\.(css|js|woff2?|ttf|ico)(\?|$)", u, re.I):
+            continue
+        seen.add(u)
+        out.append(u)
+    return out
+
+
+# ------------------------------------------------------------------ md5-crypt (Webshare)
+
+_ITOA64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def md5_crypt(password, salt, magic="$1$"):
+    """Klasický unixový MD5-crypt ($1$), potřebný pro přihlášení k Webshare."""
+    pw = password.encode("utf-8")
+    if salt.startswith(magic):
+        salt = salt[len(magic):]
+    salt = salt.split("$", 1)[0][:8].encode("utf-8")
+    mg = magic.encode()
+    ctx = hashlib.md5(pw + mg + salt)
+    final = hashlib.md5(pw + salt + pw).digest()
+    pl = len(pw)
+    while pl > 0:
+        ctx.update(final[:min(16, pl)])
+        pl -= 16
+    i = len(pw)
+    while i:
+        ctx.update(b"\x00" if i & 1 else pw[:1])
+        i >>= 1
+    final = ctx.digest()
+    for i in range(1000):
+        c = hashlib.md5()
+        c.update(pw if i & 1 else final)
+        if i % 3:
+            c.update(salt)
+        if i % 7:
+            c.update(pw)
+        c.update(final if i & 1 else pw)
+        final = c.digest()
+
+    def to64(v, n):
+        s = ""
+        while n > 0:
+            s += _ITOA64[v & 0x3F]
+            v >>= 6
+            n -= 1
+        return s
+    f = final
+    out = (to64((f[0] << 16) | (f[6] << 8) | f[12], 4) + to64((f[1] << 16) | (f[7] << 8) | f[13], 4) +
+           to64((f[2] << 16) | (f[8] << 8) | f[14], 4) + to64((f[3] << 16) | (f[9] << 8) | f[15], 4) +
+           to64((f[4] << 16) | (f[10] << 8) | f[5], 4) + to64(f[11], 2))
+    return magic + salt.decode() + "$" + out
+
+
+# ------------------------------------------------------------------ hostingy
+
+class Plan:
+    """Jak stáhnout: kind = 'http' | 'process'."""
+
+    def __init__(self, kind, **kw):
+        self.kind = kind
+        self.url = kw.get("url")
+        self.filename = kw.get("filename")
+        self.headers = kw.get("headers") or {}
+        self.opener = kw.get("opener")
+        self.cmd = kw.get("cmd")
+        self.parser = kw.get("parser")
+        self.title = kw.get("title")
+        self.cookiefile = kw.get("cookiefile")
+        self.auth = kw.get("auth")          # (user, password) pro aria2c
+        self.extractable = kw.get("extractable", True)
+
+
+_ws_tokens = {}
+_ws_lock = threading.Lock()
+
+
+def _ws_call(opener, op, data):
+    _u, _h, body = http_get(opener, f"https://webshare.cz/api/{op}/", data=data,
+                            headers={"Accept": "text/xml; charset=UTF-8"})
+    root = ET.fromstring(body)
+    if (root.findtext("status") or "") != "OK":
+        raise DownloadError(f"Webshare: {root.findtext('message') or root.findtext('code') or 'chyba'}")
+    return root
+
+
+def resolve_webshare(task, url):
+    m = re.search(r"/file/([A-Za-z0-9]+)", url) or re.search(r"[?&]ident=([A-Za-z0-9]+)", url)
+    if not m:
+        raise DownloadError("Webshare: v odkazu chybí identifikátor souboru")
+    ident = m.group(1)
+    op = make_opener()
+    acc = task.account("webshare")
+    token = ""
+    if acc and acc.get("mode") == "password" and acc.get("user"):
+        user, pw = acc["user"], acc.get("password", "")
+        with _ws_lock:
+            token = _ws_tokens.get(user, "")
+            if not token:
+                salt = _ws_call(op, "salt", {"username_or_email": user}).findtext("salt") or ""
+                hashed = hashlib.sha1(md5_crypt(pw, salt).encode()).hexdigest()
+                digest = hashlib.md5(f"{user}:Webshare:{pw}".encode()).hexdigest()
+                token = _ws_call(op, "login", {"username_or_email": user, "password": hashed,
+                                               "digest": digest, "keep_logged_in": 1}).findtext("token")
+                _ws_tokens[user] = token or ""
+                task.log.emit("Webshare: přihlášeno\n")
+    try:
+        info = _ws_call(op, "file_info", {"ident": ident, "wst": token})
+        name = info.findtext("name")
+    except Exception:
+        name = None
+    link = _ws_call(op, "file_link", {"ident": ident, "wst": token,
+                                      "download_type": "file_download"}).findtext("link")
+    if not link:
+        raise DownloadError("Webshare nevrátil odkaz ke stažení")
+    return Plan("http", url=link, filename=safe_name(name) if name else None, title=name)
+
+
+def resolve_gdrive(task, url):
+    if "/folders/" in url or "/drive/folders" in url:
+        raise DownloadError("Složky Google Drive: přidejte účet v menu Úložiště (rclone) "
+                            "nebo stáhněte jednotlivé soubory")
+    m = (re.search(r"/file/d/([\w-]+)", url) or re.search(r"[?&]id=([\w-]+)", url) or
+         re.search(r"/d/([\w-]+)", url))
+    if not m:
+        raise DownloadError("Google Drive: v odkazu chybí ID souboru")
+    fid = m.group(1)
+    if "docs.google.com/document" in url:
+        return Plan("http", url=f"https://docs.google.com/document/d/{fid}/export?format=docx")
+    if "docs.google.com/spreadsheets" in url:
+        return Plan("http", url=f"https://docs.google.com/spreadsheets/d/{fid}/export?format=xlsx")
+    if "docs.google.com/presentation" in url:
+        return Plan("http", url=f"https://docs.google.com/presentation/d/{fid}/export/pptx")
+    op = make_opener()
+    dl = f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t"
+    try:
+        final, h, body = http_get(op, dl, headers={"Range": "bytes=0-2047"}, limit=4096)
+        if "text/html" in (h.get("Content-Type") or ""):
+            page = body.decode("utf-8", "replace")
+            form = re.search(r'action="([^"]+)"', page)
+            if form:
+                params = dict(re.findall(r'name="([^"]+)" value="([^"]*)"', page))
+                dl = html.unescape(form.group(1)) + "?" + urllib.parse.urlencode(params)
+            elif "ServiceLogin" in page or "accounts.google" in page:
+                raise DownloadError("Google Drive: soubor není veřejně sdílený")
+    except DownloadError:
+        raise
+    except Exception:
+        pass
+    return Plan("http", url=dl, opener=op)
+
+
+def resolve_dropbox(task, url):
+    u = urllib.parse.urlparse(url)
+    q = dict(urllib.parse.parse_qsl(u.query))
+    q["dl"] = "1"
+    return Plan("http", url=urllib.parse.urlunparse(u._replace(query=urllib.parse.urlencode(q))))
+
+
+def resolve_onedrive(task, url):
+    host = host_of(url)
+    if "sharepoint.com" in host:
+        sep = "&" if "?" in url else "?"
+        return Plan("http", url=url + sep + "download=1")
+    import base64
+    enc = base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+    return Plan("http", url=f"https://api.onedrive.com/v1.0/shares/u!{enc}/root/content")
+
+
+def resolve_pcloud(task, url):
+    code = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query)).get("code")
+    if not code:
+        raise DownloadError("pCloud: v odkazu chybí parametr code")
+    op = make_opener()
+    last = "neznámá chyba"
+    for api in ("https://eapi.pcloud.com", "https://api.pcloud.com"):
+        try:
+            _u, _h, body = http_get(op, f"{api}/getpublinkdownload?code={code}&forcedownload=1")
+            d = json.loads(body)
+            if d.get("result") == 0 and d.get("hosts"):
+                return Plan("http", url="https://" + d["hosts"][0] + d["path"])
+            last = d.get("error", last)
+        except Exception as e:
+            last = str(e)
+    raise DownloadError(f"pCloud: {last} (složky stáhněte přes Úložiště/rclone)")
+
+
+def resolve_mediafire(task, url):
+    op = make_opener()
+    _f, _h, body = http_get(op, url)
+    page = body.decode("utf-8", "replace")
+    m = (re.search(r'href="(https?://download[^"]+)"', page) or
+         re.search(r'"(https?://download\d+\.mediafire\.com/[^"]+)"', page))
+    if not m:
+        raise DownloadError("MediaFire: odkaz ke stažení nenalezen (soubor smazán?)")
+    return Plan("http", url=html.unescape(m.group(1)), opener=op)
+
+
+def resolve_mega(task, url):
+    megadl = task.tools.get("megadl")
+    if not megadl:
+        raise DownloadError("Pro Mega je potřeba megatools (Fedora: sudo dnf install megatools, "
+                            "Debian: sudo apt install megatools)")
+    os.makedirs(task.opts["outdir"], exist_ok=True)
+    return Plan("process", cmd=[megadl, "--path", task.opts["outdir"], url], parser="mega",
+                extractable=False)
+
+
+# název, domény, resolver, barva odznaku
+HOSTERS = [
+    ("Webshare", ["webshare.cz"], resolve_webshare, "#f39c12"),
+    ("GDrive", ["drive.google.com", "docs.google.com", "drive.usercontent.google.com"],
+     resolve_gdrive, "#1fa463"),
+    ("Dropbox", ["dropbox.com", "dropboxusercontent.com"], resolve_dropbox, "#0061fe"),
+    ("OneDrive", ["1drv.ms", "onedrive.live.com", "sharepoint.com"], resolve_onedrive, "#0f78d4"),
+    ("pCloud", ["pcloud.link", "pcloud.com", "u.pcloud.link", "e.pcloud.link"], resolve_pcloud, "#17bed0"),
+    ("MediaFire", ["mediafire.com"], resolve_mediafire, "#1299f3"),
+    ("Mega", ["mega.nz", "mega.co.nz", "mega.io"], resolve_mega, "#d9272e"),
+]
+HOSTER_DOMAINS = [d for _n, ds, _r, _c in HOSTERS for d in ds]
+
+
+def find_hoster(url):
+    h = host_of(url)
+    for name, doms, fn, color in HOSTERS:
+        if domain_match(h, doms):
+            return name, fn, color
+    return None
+
+
+# ------------------------------------------------------------------ úloha (vlákno)
+
+ARIA2_ERRORS = {
+    1: "Neznámá chyba při stahování", 2: "Vypršel časový limit spojení",
+    3: "Soubor nebyl nalezen (404)", 4: "Soubor nebyl nalezen (404)",
+    5: "Stahování bylo příliš pomalé", 6: "Chyba sítě", 9: "Nedostatek místa na disku",
+    13: "Soubor už existuje", 15: "Soubor nelze otevřít pro zápis", 16: "Soubor nelze vytvořit",
+    18: "Nelze vytvořit složku", 19: "Nelze přeložit adresu serveru (DNS)",
+    22: "Server vrátil chybnou odpověď", 24: "Je potřeba přihlášení (401/403)",
+    26: "Torrent / metalink je poškozený", 28: "Chybný odkaz",
+}
+
+ARCHIVE = re.compile(r"\.(zip|rar|7z|tar|tar\.gz|tgz|tar\.bz2|tbz2|tar\.xz|txz)$", re.I)
+
+
+class Task(QThread):
+    progress = pyqtSignal(int, float, str, str, str)   # id, %, rychlost, zbývá, velikost
+    titled = pyqtSignal(int, str, str)                 # id, název, typ
+    status = pyqtSignal(int, str)
+    log = pyqtSignal(str)
+    finished_item = pyqtSignal(int, str, str)          # id, výsledek, zpráva
+
+    def __init__(self, item, env, parent=None):
+        super().__init__(parent)
+        self.iid = item["id"]
+        self.url = item["url"]
+        self.opts = dict(item["opts"])
+        self.extra = dict(item.get("extra") or {})
+        self.env = env
+        self.tools = env["tools"]
+        self.proc = None
+        self._stop = False
+        self._last_emit = 0
+        self.saved_path = None
+
+    # --- ovládání
+    def stop(self):
+        self._stop = True
+        p = self.proc
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+                try:
+                    p.wait(3)
+                except Exception:
+                    p.kill()
+            except Exception:
+                pass
+
+    def check(self):
+        if self._stop:
+            raise Stopped()
+
+    def account(self, key_or_url):
+        return self.env["account"](key_or_url)
+
+    # --- hlavní běh
+    def run(self):
+        try:
+            self.status.emit(self.iid, "Zjišťuji…")
+            plan = self.resolve()
+            self.check()
+            self.status.emit(self.iid, "Stahuje")
+            if plan.kind == "http":
+                self.download_http(plan)
+            else:
+                self.run_process(plan.cmd, plan.parser)
+            self.check()
+            if self.opts.get("extract") and plan.extractable and self.saved_path:
+                self.extract(self.saved_path)
+            self.finished_item.emit(self.iid, "Hotovo", self.saved_path or "")
+        except Stopped:
+            self.finished_item.emit(self.iid, "Zastaveno", "")
+        except Exception as e:
+            msg = str(e) or e.__class__.__name__
+            if isinstance(e, urllib.error.HTTPError):
+                msg = f"HTTP {e.code} {e.reason}"
+            self.log.emit(f"✖ {msg}\n")
+            self.finished_item.emit(self.iid, "Chyba", msg)
+
+    # --- rozhodnutí, čím stahovat
+    def resolve(self):
+        url, method = self.url, self.opts.get("method", "Automaticky")
+        if url.startswith("rclone:"):
+            return self.plan_rclone(url[7:])
+        if url.startswith("magnet:") or (urllib.parse.urlparse(url).path.lower().endswith(".torrent")
+                                          and method != "Video (yt-dlp)"):
+            return self.plan_aria2(url, torrent=True)
+        if method == "Video (yt-dlp)":
+            return self.plan_ytdlp()
+        if method == "Soubor (přímý odkaz)":
+            return self.plan_file(Plan("http", url=url, opener=self.site_opener(url)))
+        hz = find_hoster(url)
+        if hz:
+            name, fn, _c = hz
+            self.titled.emit(self.iid, "", name)
+            self.log.emit(f"\n━━━ {url}\n{name}: zjišťuji odkaz ke stažení…\n")
+            self._logged = True
+            return self.plan_file(fn(self, url))
+        if domain_match(host_of(url), self.env["media_domains"]):
+            return self.plan_ytdlp()
+        if looks_like_file(url):
+            return self.plan_file(Plan("http", url=url, opener=self.site_opener(url)))
+        # neznámý web: soubor, nebo stránka s videem?
+        op = self.site_opener(url)
+        try:
+            info = probe(op, url)
+        except Exception as e:
+            self.log.emit(f"Nelze zjistit typ odkazu ({e}), zkouším yt-dlp\n")
+            return self.plan_ytdlp()
+        if not info["html"]:
+            self.titled.emit(self.iid, info["name"], "Soubor")
+            return self.plan_file(Plan("http", url=info["url"], opener=op, filename=info["name"]))
+        return self.plan_ytdlp(generic=True)
+
+    def site_opener(self, url):
+        acc = self.account(url) or {}
+        return make_opener(acc, acc.get("cookiefile") if acc.get("mode") == "file" else None)
+
+    def plan_ytdlp(self, generic=False):
+        base = self.tools.get("ytdlp")
+        if not base:
+            raise DownloadError("yt-dlp není nainstalovaný (pip install -U yt-dlp)")
+        self.titled.emit(self.iid, "", "Video")
+        args = self.env["ytdlp_args"](self.url, self.opts, self.account(self.url) or {})
+        self.generic = generic
+        cmd = base + args
+        self.log.emit(f"\n━━━ {self.url}\n$ {self.env['masked'](cmd)}\n")
+        return Plan("process", cmd=cmd, parser="ytdlp", extractable=False)
+
+    def plan_file(self, plan):
+        """Přímý soubor: aria2c (rychlejší), jinak vestavěný stahovač."""
+        if plan.kind != "http":
+            return plan
+        if self.tools.get("aria2c") and self.opts.get("aria2", True):
+            return self.plan_aria2(plan.url, plan=plan)
+        return plan
+
+    def plan_aria2(self, url, torrent=False, plan=None):
+        a = self.tools.get("aria2c")
+        if not a:
+            if torrent:
+                raise DownloadError("Torrenty a magnet odkazy potřebují aria2 "
+                                    "(Fedora: sudo dnf install aria2)")
+            return plan
+        out = self.opts["outdir"]
+        os.makedirs(out, exist_ok=True)
+        n = str(max(1, min(16, int(self.opts.get("connections", 8) or 8))))
+        cmd = [a, "-d", out, "-c", "--file-allocation=none", "--summary-interval=1",
+               "--console-log-level=notice", "--download-result=hide", "--show-console-readout=false",
+               "--enable-color=false",
+               "--content-disposition-default-utf8=true", "--max-tries=5", "--retry-wait=3",
+               f"--user-agent={UA}", "--auto-file-renaming=false", "--allow-overwrite=false"]
+        if torrent:
+            cmd += ["--seed-time=0", "--bt-save-metadata=false", "--follow-torrent=mem"]
+            self.titled.emit(self.iid, "", "Torrent")
+        else:
+            cmd += ["-x", n, "-s", n, "-k", "1M"]
+        rate = self.opts.get("rate", "").strip()
+        if rate:
+            cmd.append(f"--max-download-limit={rate}")
+        if plan:
+            if plan.filename:
+                cmd += ["-o", plan.filename]
+            for k, v in plan.headers.items():
+                cmd.append(f"--header={k}: {v}")
+            if plan.opener is not None and len(plan.opener.jar):
+                fd, cf = tempfile.mkstemp(prefix="stahovac-cookies-", suffix=".txt")
+                os.close(fd)
+                plan.opener.jar.save(cf, ignore_discard=True, ignore_expires=True)
+                self.cookie_tmp = cf
+                cmd.append(f"--load-cookies={cf}")
+            acc = self.account(url) or {}
+            if acc.get("mode") == "password" and acc.get("user") and not find_hoster(self.url):
+                cmd += [f"--http-user={acc['user']}", f"--http-passwd={acc.get('password', '')}"]
+        cmd.append(url)
+        if not getattr(self, "_logged", False):
+            self.log.emit(f"\n━━━ {self.url}\n")
+            self._logged = True
+        self.log.emit("aria2c: stahuji…\n")
+        return Plan("process", cmd=cmd, parser="aria2", extractable=not torrent)
+
+    def plan_rclone(self, path):
+        rc = self.tools.get("rclone")
+        if not rc:
+            raise DownloadError("rclone není nainstalovaný (Fedora: sudo dnf install rclone)")
+        out = self.opts["outdir"]
+        is_dir = self.extra.get("dir", False)
+        name = path.rstrip("/").split("/")[-1].split(":")[-1] or path.split(":")[0]
+        dest = os.path.join(out, safe_name(name)) if is_dir else out
+        os.makedirs(dest, exist_ok=True)
+        self.titled.emit(self.iid, name, "Úložiště")
+        cmd = [rc, "copy", path, dest, "--stats", "1s", "--stats-one-line", "-v",
+               "--stats-log-level", "NOTICE"]
+        rate = self.opts.get("rate", "").strip()
+        if rate:
+            cmd += ["--bwlimit", rate]
+        self.log.emit(f"\n━━━ {path}\n$ {' '.join(cmd)}\n")
+        if not is_dir:
+            self.saved_path = os.path.join(out, name)
+        return Plan("process", cmd=cmd, parser="rclone", extractable=not is_dir)
+
+    # --- spouštění externích programů
+    def run_process(self, cmd, parser):
+        kw = {}
+        if os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.DEVNULL, env=env, **kw)
+        except FileNotFoundError:
+            raise DownloadError(f"Program nenalezen: {cmd[0]}")
+        handle = getattr(self, "parse_" + parser)
+        self._unsupported = False
+        self._last_error = ""
+        buf = b""
+        try:
+            while True:
+                chunk = self.proc.stdout.read1(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                parts = re.split(rb"[\r\n]", buf)
+                buf = parts.pop()
+                for p in parts:
+                    line = p.decode("utf-8", "replace").strip()
+                    if line:
+                        handle(line)
+            if buf.strip():
+                handle(buf.decode("utf-8", "replace").strip())
+            rc = self.proc.wait()
+        finally:
+            cf = getattr(self, "cookie_tmp", None)
+            if cf and os.path.exists(cf):
+                os.remove(cf)
+        self.check()
+        if rc != 0:
+            if parser == "ytdlp" and self._unsupported:
+                raise DownloadError("Na stránce nebylo nalezeno video ani soubor. "
+                                    "Zkuste „Odkazy ze stránky…“ (Ctrl+G).")
+            if parser == "aria2" and rc in ARIA2_ERRORS:
+                raise DownloadError(ARIA2_ERRORS[rc])
+            if self._last_error:
+                raise DownloadError(self._last_error[:300])
+            raise DownloadError(f"{os.path.basename(cmd[0])} skončil s chybou (kód {rc})")
+
+    def emit_progress(self, pct, speed="", eta="", size="", force=False):
+        now = time.monotonic()
+        if force or now - self._last_emit > 0.4:
+            self._last_emit = now
+            self.progress.emit(self.iid, float(pct), speed, eta, size)
+
+    def parse_ytdlp(self, line):
+        if line.startswith("PROG|"):
+            p = (line.split("|", 5) + [""] * 5)[1:6]
+            pct, speed, eta, title, total = (x.strip() for x in p)
+            try:
+                v = float(pct.replace("%", ""))
+            except ValueError:
+                v = 0.0
+            if title and title != "NA":
+                self.titled.emit(self.iid, title, "")
+            self.emit_progress(v, "" if speed in ("NA", "Unknown B/s") else speed,
+                               "" if eta in ("NA", "Unknown") else eta,
+                               "" if total in ("NA", "N/A") else total)
+            return
+        if line.startswith(("[Merger]", "[EmbedSubtitle]", "[EmbedThumbnail]", "[Metadata]",
+                            "[ExtractAudio]", "[FFmpeg", "[VideoConvertor]")):
+            self.status.emit(self.iid, "Zpracovává")
+        if "Unsupported URL" in line:
+            self._unsupported = True
+        if line.startswith("ERROR:"):
+            self._last_error = line[6:].strip()
+        self.log.emit(line + "\n")
+
+    _ARIA = re.compile(r"\[#\w+\s+(?:SEED\([^)]*\)\s+)?([\d.]+\w*)/([\d.]+\w*)\((\d+)%\)"
+                       r"(?:.*?DL:([\d.]+\w*))?(?:.*?ETA:(\w+))?")
+
+    def parse_aria2(self, line):
+        m = self._ARIA.search(line)
+        if m:
+            size = m.group(2)
+            spd = (m.group(4) + "/s") if m.group(4) else ""
+            self.emit_progress(int(m.group(3)), spd, m.group(5) or "", size)
+            return
+        if line.startswith("FILE:"):
+            f = line[5:].strip()
+            if f and not f.startswith("[MEMORY]"):
+                self.saved_path = f
+                self.titled.emit(self.iid, os.path.basename(f), "")
+            return
+        m = re.search(r"Download complete:\s*(.+)$", line)
+        if m:
+            self.saved_path = m.group(1).strip()
+            self.emit_progress(100, "", "", "", force=True)
+        if line.startswith(("***", "===", "---")) or not line.strip():
+            return
+        if re.match(r"^\d\d/\d\d \d\d:\d\d:\d\d \[NOTICE\] (Downloading|Seeding|CUID)", line):
+            return
+        self.log.emit(line + "\n")
+
+    _RCLONE = re.compile(r"([\d.]+\s*\w*B)\s*/\s*([\d.]+\s*\w*B),\s*(\d+)%,\s*([\d.]+\s*\w*B/s)"
+                         r"(?:,\s*ETA\s*(\S+))?")
+
+    def parse_rclone(self, line):
+        m = self._RCLONE.search(line)
+        if m:
+            self.emit_progress(int(m.group(3)), m.group(4), (m.group(5) or "").replace("-", ""),
+                               m.group(2))
+            return
+        if "ERROR" in line or "Failed to" in line:
+            self._last_error = line.split(":", 2)[-1].strip() if ":" in line else line
+        self.log.emit(line + "\n")
+
+    _MEGA = re.compile(r"([\d.]+)%\s*-\s*.*?of\s+([\d.]+\s*\w+).*?\(([\d.]+\s*\w+/s)\)")
+
+    def parse_mega(self, line):
+        m = self._MEGA.search(line)
+        if m:
+            self.emit_progress(float(m.group(1)), m.group(3), "", m.group(2))
+            return
+        m = re.search(r"Downloaded\s+(.+)$", line)
+        if m:
+            self.saved_path = os.path.join(self.opts["outdir"], m.group(1).strip())
+        self.log.emit(line + "\n")
+
+    def parse_7z(self, line):
+        m = re.search(r"(\d+)%", line)
+        if m:
+            self.emit_progress(int(m.group(1)), "", "", "")
+            return
+        if line.startswith(("ERROR", "Can not", "Wrong password")):
+            self.log.emit(line + "\n")
+
+    # --- vestavěný HTTP stahovač
+    def download_http(self, plan):
+        out = self.opts["outdir"]
+        os.makedirs(out, exist_ok=True)
+        op = plan.opener or make_opener()
+        headers = dict(plan.headers)
+        if not getattr(self, "_logged", False):
+            self.log.emit(f"\n━━━ {self.url}\n")
+        self.log.emit(f"Stahuji: {plan.url}\n")
+        req = urllib.request.Request(plan.url, headers=headers)
+        r = op.open(req, timeout=60)
+        name = plan.filename or filename_from(r.headers, r.geturl())
+        path = os.path.join(out, name)
+        part = path + ".part"
+        total = r.headers.get("Content-Length")
+        total = int(total) if total and total.isdigit() else None
+        self.titled.emit(self.iid, name, "")
+        if os.path.exists(path) and not os.path.exists(part) and total and os.path.getsize(path) == total:
+            r.close()
+            self.log.emit(f"Soubor už existuje: {path}\n")
+            self.saved_path = path
+            self.emit_progress(100, "", "", human(total), force=True)
+            return
+        start = 0
+        if os.path.exists(part) and os.path.getsize(part) > 0:
+            have = os.path.getsize(part)
+            r.close()
+            req = urllib.request.Request(plan.url, headers=dict(headers, Range=f"bytes={have}-"))
+            r = op.open(req, timeout=60)
+            if r.status == 206:
+                start = have
+                cr = r.headers.get("Content-Range", "")
+                if "/" in cr and cr.split("/")[-1].isdigit():
+                    total = int(cr.split("/")[-1])
+                self.log.emit(f"Navazuji od {human(have)}\n")
+        limit = parse_rate(self.opts.get("rate", ""))
+        done = start
+        t0, d0 = time.monotonic(), done
+        speed = 0.0
+        with r, open(part, "ab" if start else "wb") as f:
+            while True:
+                self.check()
+                chunk = r.read(CHUNK)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                now = time.monotonic()
+                if now - t0 >= 0.5:
+                    speed = (done - d0) / (now - t0)
+                    t0, d0 = now, done
+                if limit:
+                    want = (done - d0) / limit - (time.monotonic() - t0)
+                    if want > 0:
+                        time.sleep(min(want, 1.0))
+                pct = done * 100 / total if total else 0
+                eta = ""
+                if total and speed > 0:
+                    s = int((total - done) / speed)
+                    eta = f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+                self.emit_progress(pct, human(speed) + "/s" if speed else "", eta,
+                                   human(total) if total else human(done))
+        if total and done < total:
+            raise DownloadError(f"Stahování nedokončeno ({human(done)} z {human(total)}) – zkuste znovu")
+        if os.path.exists(path):
+            base, ext = os.path.splitext(path)
+            i = 1
+            while os.path.exists(f"{base} ({i}){ext}"):
+                i += 1
+            path = f"{base} ({i}){ext}"
+        os.replace(part, path)
+        self.saved_path = path
+        self.emit_progress(100, "", "", human(done), force=True)
+        self.log.emit(f"✔ Uloženo: {path}\n")
+
+    # --- rozbalení
+    def extract(self, path):
+        if not os.path.isfile(path) or not ARCHIVE.search(path):
+            return
+        m = re.search(r"\.part(\d+)\.rar$", path, re.I)
+        if m and int(m.group(1)) != 1:
+            return
+        stem = re.sub(r"(\.part\d+)?\.(rar|zip|7z)$|\.(tar(\.\w+)?|tgz|tbz2|txz)$", "",
+                      os.path.basename(path), flags=re.I)
+        dest = os.path.join(os.path.dirname(path), safe_name(stem))
+        os.makedirs(dest, exist_ok=True)
+        self.status.emit(self.iid, "Rozbaluje")
+        self.emit_progress(0, "", "", "", force=True)
+        self.log.emit(f"Rozbaluji do: {dest}\n")
+        sz = self.tools.get("7z")
+        if sz:
+            cmd = [sz, "x", "-y", "-bsp1", "-bso0", "-p", f"-o{dest}", path]
+            try:
+                self.run_process(cmd, "7z")
+            except DownloadError as e:
+                raise DownloadError(f"Rozbalení selhalo: {e} (archiv s heslem?)")
+        elif path.lower().endswith(".zip"):
+            with zipfile.ZipFile(path) as z:
+                z.extractall(dest)
+        elif re.search(r"\.(tar(\.\w+)?|tgz|tbz2|txz)$", path, re.I):
+            with tarfile.open(path) as t:
+                try:
+                    t.extractall(dest, filter="data")
+                except TypeError:
+                    t.extractall(dest)
+        else:
+            self.log.emit("Pro rozbalení RAR/7z nainstalujte 7-Zip (p7zip)\n")
+            return
+        if self.opts.get("extract_delete"):
+            folder = os.path.dirname(path)
+            base = re.sub(r"(\.part\d+)?\.rar$", "", os.path.basename(path), flags=re.I)
+            for f in os.listdir(folder):
+                if f == os.path.basename(path) or re.fullmatch(re.escape(base) + r"\.(part\d+\.rar|r\d\d|rar)", f, re.I):
+                    try:
+                        os.remove(os.path.join(folder, f))
+                    except OSError:
+                        pass
+        self.log.emit("✔ Rozbaleno\n")

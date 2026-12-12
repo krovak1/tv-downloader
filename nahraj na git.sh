@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Nahraje projekt na GitHub (krovak1/tv-downloader)
+# Nahraje projekt na GitHub (krovak1/stahovac)
 cd "$(dirname "$(readlink -f "$0")")" || exit 1
 
-REPO="tv-downloader"
+REPO="stahovac"
 USER_GH="krovak1"
 MSG="${1:-Aktualizace $(date '+%Y-%m-%d %H:%M')}"
 

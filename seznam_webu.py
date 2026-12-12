@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Vygeneruje seznam webů podporovaných yt-dlp (weby.json) pro TV Downloader.
+Vygeneruje seznam webů podporovaných yt-dlp (weby.json) pro Stahovač.
 U každého webu: název, domény a zda podporuje přihlášení jménem a heslem.
 Použití:  python3 seznam_webu.py [výstup.json]
 """

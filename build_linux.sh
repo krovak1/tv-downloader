@@ -1,24 +1,26 @@
 #!/usr/bin/env bash
-# TV Downloader – sestavení balíčků .deb a .rpm (Python skripty + systémové PyQt6)
+# Stahovač – sestavení balíčků .deb a .rpm (Python skripty + systémové PyQt6)
 # Fedora:  sudo dnf install rpm-build dpkg      (pro oba balíčky)
 # Debian/Ubuntu:  sudo apt install dpkg-dev rpm
 set -e
 cd "$(dirname "$(readlink -f "$0")")"
 
-NAME="tv-downloader"
-VERSION="$(grep -m1 '^APP_VERSION' tv_downloader.py | cut -d'"' -f2)"
+NAME="stahovac"
+VERSION="$(grep -m1 '^APP_VERSION' stahovac.py | cut -d'"' -f2)"
 RELEASE="1"
 DIST="$PWD/dist"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$DIST"
 
-echo "== TV Downloader $VERSION =="
+echo "== Stahovač $VERSION =="
 
 # --- společný strom souborů ---------------------------------------------------
 ROOT="$WORK/root"
-install -Dm755 tv_downloader.py      "$ROOT/opt/$NAME/tv_downloader.py"
+install -Dm755 stahovac.py      "$ROOT/opt/$NAME/stahovac.py"
 install -Dm644 seznam_webu.py        "$ROOT/opt/$NAME/seznam_webu.py"
+install -Dm644 stahovani.py          "$ROOT/opt/$NAME/stahovani.py"
+install -Dm644 uloziste.py           "$ROOT/opt/$NAME/uloziste.py"
 install -Dm644 weby.json             "$ROOT/opt/$NAME/weby.json"
 install -Dm644 packaging/icon.png    "$ROOT/usr/share/icons/hicolor/256x256/apps/$NAME.png"
 install -Dm644 packaging/icon.png    "$ROOT/usr/share/pixmaps/$NAME.png"
@@ -26,7 +28,7 @@ install -Dm644 packaging/icon.png    "$ROOT/usr/share/pixmaps/$NAME.png"
 install -d "$ROOT/usr/bin"
 cat > "$ROOT/usr/bin/$NAME" <<EOF
 #!/bin/sh
-exec python3 /opt/$NAME/tv_downloader.py "\$@"
+exec python3 /opt/$NAME/stahovac.py "\$@"
 EOF
 chmod 755 "$ROOT/usr/bin/$NAME"
 
@@ -34,15 +36,16 @@ install -d "$ROOT/usr/share/applications"
 cat > "$ROOT/usr/share/applications/$NAME.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=TV Downloader
-GenericName=Stahování videí
-Comment=Stahování z iPrima, České televize, STVR a dalších webů přes yt-dlp
+Name=Stahovač
+GenericName=Univerzální stahovač
+Comment=Videa, soubory, hostingy, torrenty a cloudová úložiště
 Exec=$NAME %U
 Icon=$NAME
 Terminal=false
 Categories=AudioVideo;Video;Network;
-Keywords=yt-dlp;iprima;ivysilani;stvr;youtube;video;download;
-StartupWMClass=tv-downloader
+Keywords=yt-dlp;iprima;ivysilani;stvr;youtube;video;download;jdownloader;torrent;webshare;
+MimeType=x-scheme-handler/magnet;application/x-bittorrent;
+StartupWMClass=stahovac
 EOF
 
 BUILT=0
@@ -60,13 +63,18 @@ Section: video
 Priority: optional
 Architecture: all
 Depends: python3, python3-pyqt6, ffmpeg
-Recommends: yt-dlp
+Recommends: yt-dlp, aria2, rclone, p7zip-full, megatools
+Replaces: tv-downloader
+Conflicts: tv-downloader
+Provides: tv-downloader
 Installed-Size: $SIZE
 Maintainer: Marek Chromý <marekchromy@seznam.cz>
-Homepage: https://github.com/krovak1/tv-downloader
-Description: Stahování videí z iPrima, ČT, STVR a dalších webů
- Grafické rozhraní pro yt-dlp s frontou stahování, volbou kvality,
- CZ/SK dabingem a titulky a přihlášením pro jednotlivé služby.
+Homepage: https://github.com/krovak1/stahovac
+Description: Univerzální stahovač – videa, soubory, hostingy, torrenty, cloud
+ Videa z iPrima, ČT, STVR a 1800+ webů (yt-dlp), přímé soubory (aria2c),
+ hostingy (Webshare, Google Drive, Dropbox, OneDrive, pCloud, MediaFire, Mega),
+ torrenty a cloudová úložiště s přihlášením (rclone). Souběžná fronta,
+ navazování, rozbalování archivů, odkazy ze stránky, sledování schránky.
 EOF
     cat > "$D/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
@@ -91,21 +99,28 @@ if command -v rpmbuild >/dev/null 2>&1; then
 Name:           $NAME
 Version:        $VERSION
 Release:        $RELEASE
-Summary:        Stahování videí z iPrima, ČT, STVR a dalších webů
+Summary:        Univerzální stahovač – videa, soubory, hostingy, torrenty, cloud
 License:        MIT
-URL:            https://github.com/krovak1/tv-downloader
+URL:            https://github.com/krovak1/stahovac
 Source0:        $NAME-root.tar.gz
 BuildArch:      noarch
+Obsoletes:      tv-downloader < 3.0
+Provides:       tv-downloader = %{version}-%{release}
 Requires:       python3
 Requires:       python3-pyqt6
 Requires:       yt-dlp
 Requires:       (ffmpeg or ffmpeg-free)
+Recommends:     aria2
+Recommends:     rclone
+Recommends:     (7zip or p7zip-plugins)
+Recommends:     megatools
 %global debug_package %{nil}
 %global __brp_mangle_shebangs %{nil}
 
 %description
-Grafické rozhraní pro yt-dlp s frontou stahování, volbou kvality,
-CZ/SK dabingem a titulky a přihlášením pro jednotlivé služby.
+Videa z iPrima, ČT, STVR a 1800+ webů (yt-dlp), přímé soubory (aria2c),
+hostingy (Webshare, Google Drive, Dropbox, OneDrive, pCloud, MediaFire, Mega),
+torrenty a cloudová úložiště s přihlášením (rclone).
 
 %prep
 %build

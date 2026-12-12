@@ -1,4 +1,4 @@
-; TV Downloader – instalátor pro Windows (NSIS)
+; Stahovač – instalátor pro Windows (NSIS)
 ; Sestavení: makensis /DVERSION=2.0 packaging\installer.nsi   (spouští build_windows.bat)
 
 Unicode true
@@ -7,14 +7,14 @@ Unicode true
 !ifndef VERSION
   !define VERSION "2.0"
 !endif
-!define APPNAME "TV Downloader"
-!define APPEXE  "TV Downloader.exe"
-!define REGKEY  "Software\Microsoft\Windows\CurrentVersion\Uninstall\TVDownloader"
+!define APPNAME "Stahovač"
+!define APPEXE  "Stahovac.exe"
+!define REGKEY  "Software\Microsoft\Windows\CurrentVersion\Uninstall\Stahovac"
 
 Name "${APPNAME} ${VERSION}"
-OutFile "..\dist\TV-Downloader-Setup-${VERSION}.exe"
+OutFile "..\dist\Stahovac-Setup-${VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\${APPNAME}"
-InstallDirRegKey HKCU "Software\TVDownloader" "InstallDir"
+InstallDirRegKey HKCU "Software\Stahovac" "InstallDir"
 ; instalace bez práv správce – yt-dlp se pak může sám aktualizovat
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -39,21 +39,25 @@ Section "!${APPNAME}" SecMain
   ; ukončit běžící instanci, aby šly soubory přepsat
   nsExec::Exec 'taskkill /F /IM "${APPEXE}"'
   SetOutPath "$INSTDIR"
-  File /r "..\dist\TV Downloader\*.*"
+  File /r "..\dist\Stahovac\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   CreateDirectory "$SMPROGRAMS\${APPNAME}"
   CreateShortCut "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\${APPEXE}"
   CreateShortCut "$SMPROGRAMS\${APPNAME}\Odinstalovat.lnk" "$INSTDIR\Uninstall.exe"
 
-  WriteRegStr HKCU "Software\TVDownloader" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "Software\Stahovac" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${REGKEY}" "DisplayName" "${APPNAME}"
   WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${REGKEY}" "Publisher" "Marek Chromý"
   WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\${APPEXE}"
   WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${REGKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
-  WriteRegStr HKCU "${REGKEY}" "URLInfoAbout" "https://github.com/krovak1/tv-downloader"
+  WriteRegStr HKCU "${REGKEY}" "URLInfoAbout" "https://github.com/krovak1/stahovac"
+  ; magnet odkazy otevírat v aplikaci
+  WriteRegStr HKCU "Software\Classes\magnet" "" "URL:Magnet"
+  WriteRegStr HKCU "Software\Classes\magnet" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\magnet\shell\open\command" "" '"$INSTDIR\${APPEXE}" "%1"'
   WriteRegDWORD HKCU "${REGKEY}" "NoModify" 1
   WriteRegDWORD HKCU "${REGKEY}" "NoRepair" 1
 SectionEnd
@@ -68,6 +72,9 @@ Section "Uninstall"
   Delete "$DESKTOP\${APPNAME}.lnk"
   RMDir /r "$SMPROGRAMS\${APPNAME}"
   DeleteRegKey HKCU "${REGKEY}"
-  DeleteRegKey HKCU "Software\TVDownloader"
-  ; nastavení v %APPDATA%\tv-downloader zůstává
+  DeleteRegKey HKCU "Software\Stahovac"
+  ReadRegStr $0 HKCU "Software\Classes\magnet\shell\open\command" ""
+  StrCmp $0 '"$INSTDIR\${APPEXE}" "%1"' 0 +2
+    DeleteRegKey HKCU "Software\Classes\magnet"
+  ; nastavení v %APPDATA%\stahovac zůstává
 SectionEnd
