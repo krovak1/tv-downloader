@@ -21,6 +21,7 @@ install -Dm755 stahovac.py      "$ROOT/opt/$NAME/stahovac.py"
 install -Dm644 seznam_webu.py        "$ROOT/opt/$NAME/seznam_webu.py"
 install -Dm644 stahovani.py          "$ROOT/opt/$NAME/stahovani.py"
 install -Dm644 uloziste.py           "$ROOT/opt/$NAME/uloziste.py"
+install -Dm644 schranka.py           "$ROOT/opt/$NAME/schranka.py"
 install -Dm644 weby.json             "$ROOT/opt/$NAME/weby.json"
 install -Dm644 packaging/icon.png    "$ROOT/usr/share/icons/hicolor/256x256/apps/$NAME.png"
 install -Dm644 packaging/icon.png    "$ROOT/usr/share/pixmaps/$NAME.png"
@@ -63,7 +64,7 @@ Section: video
 Priority: optional
 Architecture: all
 Depends: python3, python3-pyqt6, ffmpeg
-Recommends: python3-pyqt6.qtsvg, yt-dlp, aria2, rclone, p7zip-full, megatools
+Recommends: python3-pyqt6.qtsvg, yt-dlp, aria2, rclone, p7zip-full, megatools, wl-clipboard
 Replaces: tv-downloader
 Conflicts: tv-downloader
 Provides: tv-downloader
@@ -114,6 +115,7 @@ Recommends:     aria2
 Recommends:     rclone
 Recommends:     (7zip or p7zip-plugins)
 Recommends:     megatools
+Recommends:     wl-clipboard
 %global debug_package %{nil}
 %global __brp_mangle_shebangs %{nil}
 

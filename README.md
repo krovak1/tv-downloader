@@ -16,7 +16,8 @@ Univerzální stahovač ve stylu JDownloaderu s přehledným GUI (PyQt6, tmavý/
 ## Funkce
 - fronta se **souběžným stahováním**, pozastavení / pokračování, obnova fronty po restartu
 - **Odkazy ze stránky** (Ctrl+G) – najde na webu odkazy na soubory, hostingy, videa a torrenty
-- **sledování schránky** – zkopírované odkazy se přidají samy
+- **sledování schránky** – odkaz zkopírovaný v prohlížeči (Ctrl+C) se přidá sám, i když je okno na pozadí
+  (KDE: přes Klipper, jiný Wayland: wl-clipboard, X11/Windows: přímo); běžné stránky se přeskočí
 - **rozbalení archivů** po stažení (ZIP, RAR, 7z, tar) a volitelné smazání archivu
 - přihlášení pro každou službu zvlášť (jméno a heslo, cookies z prohlížeče, cookies.txt)
 - seznam podporovaných webů s vyhledáváním

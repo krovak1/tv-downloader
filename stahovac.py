@@ -31,9 +31,10 @@ from PyQt6.QtWidgets import (
 
 import stahovani as S
 from uloziste import StorageDialog
+from schranka import ClipboardWatcher
 
 APP_NAME = "Stahovač"
-APP_VERSION = "3.2"
+APP_VERSION = "3.3"
 
 # ------------------------------------------------------------------ cesty
 
@@ -147,7 +148,8 @@ def default_config():
         pass
     return {
         "theme": "dark", "show_log": False, "opts": dict(DEFAULT_OPTS),
-        "parallel": 3, "auto_start": False, "watch_clipboard": False,
+        "parallel": 3, "auto_start": False, "watch_clipboard": True, "clip_supported": True,
+        "clip_v2": True,
         "accounts": accounts, "custom": [],
         "other": blank_account(OTHER_KEY, "Ostatní weby", []),
     }
@@ -161,9 +163,11 @@ def load_config():
             data = json.load(f)
         cfg["theme"] = data.get("theme", cfg["theme"])
         cfg["show_log"] = data.get("show_log", False)
-        for k in ("parallel", "auto_start", "watch_clipboard"):
+        for k in ("parallel", "auto_start", "watch_clipboard", "clip_supported", "notify"):
             if k in data:
                 cfg[k] = data[k]
+        if not data.get("clip_v2"):
+            cfg["watch_clipboard"] = True      # od verze 3.3 je sledování schránky výchozí
         cfg["opts"].update({k: v for k, v in data.get("opts", {}).items() if k in DEFAULT_OPTS})
         saved = {a.get("key"): a for a in data.get("accounts", [])}
         for acc in cfg["accounts"]:
@@ -1403,7 +1407,11 @@ class MainWindow(QMainWindow):
         self.apply_theme()
         self.load_opts()
         self.load_queue()
-        QApplication.clipboard().dataChanged.connect(self.on_clipboard)
+        self.clipw = ClipboardWatcher(self)
+        self.clipw.changed.connect(self.on_clipboard)
+        self.clipw.info.connect(self.log)
+        if self.cfg.get("watch_clipboard"):
+            self.clipw.start()
         self.statusBar().hide()
         if not self.tools.get("ytdlp"):
             self.log("⚠ yt-dlp nebyl nalezen – videa nepůjde stahovat (Nastavení → Nástroje).\n")
@@ -1475,7 +1483,7 @@ class MainWindow(QMainWindow):
         self.addAction(self.act_log)
         self.act_clip = QAction("Sledovat schránku", self)
         self.act_clip.setCheckable(True)
-        self.act_clip.setChecked(self.cfg.get("watch_clipboard", False))
+        self.act_clip.setChecked(self.cfg.get("watch_clipboard", True))
         self.act_clip.toggled.connect(self.toggle_clip)
         self.addAction(self.act_clip)
 
@@ -2099,13 +2107,19 @@ class MainWindow(QMainWindow):
         self.ch_auto = chk("Spustit stahování hned po přidání")
         g.addWidget(self.ch_auto, 5, 0, 1, 2)
         self.ch_clip = chk("Sledovat schránku – zkopírované odkazy přidat samy")
-        self.ch_clip.setChecked(self.cfg.get("watch_clipboard", False))
+        self.ch_clip.setChecked(self.cfg.get("watch_clipboard", True))
         self.ch_clip.toggled.connect(self.act_clip.setChecked)
         g.addWidget(self.ch_clip, 6, 0, 1, 2)
+        self.ch_clipsup = chk("   … jen odkazy, které umím stáhnout (běžné stránky přeskočit)")
+        self.ch_clipsup.setChecked(self.cfg.get("clip_supported", True))
+        self.ch_clipsup.toggled.connect(lambda v: (self.cfg.__setitem__("clip_supported", v), save_config(self.cfg)))
+        self.ch_clip.toggled.connect(self.ch_clipsup.setEnabled)
+        self.ch_clipsup.setEnabled(self.cfg.get("watch_clipboard", True))
+        g.addWidget(self.ch_clipsup, 7, 0, 1, 2)
         self.ch_notify = chk("Oznámení po dokončení stahování")
         self.ch_notify.setChecked(self.cfg.get("notify", True))
         self.ch_notify.toggled.connect(lambda v: self.cfg.__setitem__("notify", v))
-        g.addWidget(self.ch_notify, 7, 0, 1, 2)
+        g.addWidget(self.ch_notify, 8, 0, 1, 2)
 
         # --- Soubory
         g = group(left, "Soubory, hostingy a torrenty")
@@ -2340,7 +2354,8 @@ class MainWindow(QMainWindow):
 
     def toggle_clip(self, on):
         self.cfg["watch_clipboard"] = on
-        self.clip_last = QApplication.clipboard().text()
+        if hasattr(self, "clipw"):
+            self.clipw.start() if on else self.clipw.stop()
         if hasattr(self, "ch_clip"):
             self.ch_clip.blockSignals(True)
             self.ch_clip.setChecked(on)
@@ -2470,16 +2485,37 @@ class MainWindow(QMainWindow):
     def add_from_clipboard(self):
         self.add_urls(QApplication.clipboard().text())
 
-    def on_clipboard(self):
+    def downloadable(self, url):
+        """Umím odkaz stáhnout? (pro schránku – běžné webové stránky přeskočit)"""
+        if url.startswith(("magnet:", "rclone:")) or url.lower().split("?")[0].endswith(".torrent"):
+            return True
+        if S.find_hoster(url) or S.looks_like_file(url):
+            return True
+        h = host_of(url)
+        if domain_match(h, self.media_domains):
+            return True
+        acc = self.account_for(url)
+        return acc.get("key") != OTHER_KEY and acc.get("mode", "none") != "none" or \
+            any(acc.get("key") == k for k in SHORT)
+
+    def on_clipboard(self, text):
         if not self.cfg.get("watch_clipboard") or self.ignore_clip:
             return
-        text = QApplication.clipboard().text()
-        if not text or text == self.clip_last:
+        urls = self.tokens(text)
+        if self.cfg.get("clip_supported", True):
+            urls = [u for u in urls if self.downloadable(u)]
+        everything = {it["url"] for it in self.items}
+        urls = [u for u in urls if u not in everything]
+        if not urls:
             return
-        self.clip_last = text
-        n = self.add_urls(text, quiet=True)
+        before = len(self.items)
+        n = self.add_urls(urls, quiet=True)
         if n:
+            new = self.items[before:]
+            name = new[0]["title"] or urllib.parse.unquote(new[0]["url"])
             self.toast(f"Ze schránky přidáno: {n}")
+            if not self.isActiveWindow():
+                self.notify("Přidáno ze schránky", name if n == 1 else f"{name} a další ({n - 1})")
 
     def link_grabber(self):
         t = self.e_url.text().strip()
@@ -2753,10 +2789,11 @@ class MainWindow(QMainWindow):
             self.add_urls(d.chosen)
 
     def copy_link(self):
+        text = "\n".join(it["url"] for it in self.sel_items())
+        self.clipw.ignore_current(text)
         self.ignore_clip = True
-        QApplication.clipboard().setText("\n".join(it["url"] for it in self.sel_items()))
-        QTimer.singleShot(300, lambda: setattr(self, "ignore_clip", False))
-        self.clip_last = QApplication.clipboard().text()
+        QApplication.clipboard().setText(text)
+        QTimer.singleShot(500, lambda: setattr(self, "ignore_clip", False))
 
     def open_link(self):
         for it in self.sel_items()[:5]:
@@ -3033,6 +3070,7 @@ class MainWindow(QMainWindow):
             for t in list(self.tasks.values()):
                 t.wait(4000)
         self.save_all()
+        self.clipw.stop()
         if self.tray:
             self.tray.hide()
         e.accept()
