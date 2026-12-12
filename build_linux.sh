@@ -63,7 +63,7 @@ Section: video
 Priority: optional
 Architecture: all
 Depends: python3, python3-pyqt6, ffmpeg
-Recommends: yt-dlp, aria2, rclone, p7zip-full, megatools
+Recommends: python3-pyqt6.qtsvg, yt-dlp, aria2, rclone, p7zip-full, megatools
 Replaces: tv-downloader
 Conflicts: tv-downloader
 Provides: tv-downloader
